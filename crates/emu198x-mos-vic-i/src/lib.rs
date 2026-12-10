@@ -5,8 +5,7 @@
 //! a substantial border for a TV-visible 224×216 frame). The chip also
 //! provides 3 tone generators and 1 noise generator.
 //!
-//! Extracted from `machine-commodore-vic-20::vic` as a stand-alone chip
-//! crate so the wider workspace can reuse it.
+//! A stand-alone chip crate, so the wider workspace can reuse it.
 //!
 //! Video is text-mode. Audio is a full four-source model: three tone shift
 //! registers (bass/alto/soprano, `$900A`-`$900C`) and a 16-bit-LFSR noise
@@ -37,7 +36,8 @@
 /// VICE's `vic20/vic.c` gives PAL 1.66574035 and NTSC 1.50411479, citing
 /// codebase64 (it halves both for its own doubled rendering, which this
 /// framebuffer does not do). Against
-/// `knowledge/decisions/pixel-aspect-comes-from-the-raster.md` these clocks
+/// <https://github.com/emu198x/emu198x/blob/main/decisions/pixel-aspect-comes-from-the-raster.md>
+/// these clocks
 /// give 1.6656 and 1.5000; the old ones gave exactly half each.
 ///
 /// The claim that the VIC-20 and the C64 share a pixel shape on NTSC went with
@@ -69,7 +69,9 @@ pub const PIXELS_PER_CYCLE: u32 = 4;
 
 /// Scan lines a set displays, which is the framebuffer's height.
 ///
-/// Per `knowledge/decisions/the-framebuffer-is-the-sets-window.md`. This used
+/// Per
+/// <https://github.com/emu198x/emu198x/blob/main/decisions/the-framebuffer-is-the-sets-window.md>.
+/// This used
 /// to be a fixed 16 lines of border either side of the active 184, giving 216
 /// — 75% of a PAL field, and the comment said where it came from: "VICE
 /// typically render ~30-40 px of border each side... a clean approximation
