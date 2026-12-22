@@ -180,6 +180,16 @@ const NTSC_RASTER_LEAD: u32 = 37;
 /// `vic_read_rasterline` reports line 261 ("confirm this"), so bit 7 is set.
 const NTSC_LINE_0_DELAY: u32 = 33;
 
+/// Cycles from the horizontal origin (register 0) to a row's first fetch.
+///
+/// Four, on both parts. tlr's `split-tests/timing` reads the open bus at
+/// `$9100` and `$9200` at every cycle of a line on two PAL and two NTSC
+/// machines. With the first character fetch four cycles after the origin and
+/// character and glyph fetches alternating from there, all 1,340 samples that
+/// land on a fetch hold the byte predicted. Three or five cycles miss
+/// hundreds of them.
+const FETCH_DELAY: u32 = 4;
+
 use serde::{Deserialize, Serialize};
 
 /// VIC-20 machine-cycle clock — the rate the sound oscillators are clocked at
@@ -234,6 +244,14 @@ pub struct Vic6560 {
     /// Register 2's column count as the chip read it at the start of this
     /// line. See [`Vic6560::latch_counts`].
     columns: u32,
+    /// Cycles since the beam met the horizontal origin on a line that shows
+    /// characters, or `None` when no row is being fetched.
+    fetch_cycle: Option<u32>,
+    /// The character code the last matrix fetch read, which chooses the glyph
+    /// the next cycle fetches.
+    fetched_character: u8,
+    /// The byte this cycle's fetch put on the video data bus.
+    fetched_byte: Option<u8>,
 
     // ---- sound ----
     /// The three tone channels (0-2) and the noise channel (3).
@@ -293,6 +311,19 @@ impl LineState {
     const fn reversible(&self, normal: u32, reversed: u32) -> u32 {
         if self.reverse { normal } else { reversed }
     }
+
+    /// Where the character code for `column` lives, `row` lines into the
+    /// display.
+    const fn cell(&self, row: u32, column: u32) -> u16 {
+        let offset = row / self.char_height * self.columns + column;
+        self.screen_base.wrapping_add(offset as u16)
+    }
+
+    /// Where `character`'s eight dots for display line `row` live.
+    const fn glyph(&self, row: u32, character: u8) -> u16 {
+        let offset = character as u32 * self.char_height + row % self.char_height;
+        self.char_rom_base.wrapping_add(offset as u16)
+    }
 }
 
 impl Vic6560 {
@@ -322,6 +353,9 @@ impl Vic6560 {
             cycles_per_line: cycles,
             rows: 0,
             columns: 0,
+            fetch_cycle: None,
+            fetched_character: 0,
+            fetched_byte: None,
             sound_ch: [SoundChannel::default(); 4],
             noise_lfsr: 0,
             noise_lfsr0_old: 0,
@@ -407,11 +441,13 @@ impl Vic6560 {
                 self.scanline = 0;
                 self.frame_complete = true;
                 self.latch_counts();
+                self.fetch(&read_screen, &read_char_rom);
                 return true;
             }
         }
 
         self.latch_counts();
+        self.fetch(&read_screen, &read_char_rom);
         self.render_cycle(&read_screen, &read_colour, &read_char_rom);
 
         false
@@ -449,6 +485,55 @@ impl Vic6560 {
         if self.scanline == 0 && self.pixel_x == 2 {
             self.rows = u32::from((self.regs[3] & 0x7E) >> 1);
         }
+    }
+
+    /// The byte the chip fetched this cycle, or `None` when it fetched
+    /// nothing.
+    ///
+    /// The chip drives the video data bus with this, so a machine whose CPU
+    /// reads an address nothing answers can see it.
+    #[must_use]
+    pub const fn fetched_byte(&self) -> Option<u8> {
+        self.fetched_byte
+    }
+
+    /// Make this cycle's fetch, if the line has one: a character code, then
+    /// its glyph, for each column in turn. See [`FETCH_DELAY`].
+    ///
+    /// Lines above and below the framebuffer's window fetch too, because the
+    /// window is what a set shows and not what the chip does. A row still
+    /// being fetched when the line ends is cut off there. That case is not
+    /// measured.
+    fn fetch(&mut self, read_screen: &impl Fn(u16) -> u8, read_char_rom: &impl Fn(u16) -> u8) {
+        self.fetched_byte = None;
+        if self.pixel_x == 0 {
+            self.fetch_cycle = None;
+        }
+        let line = self.line_state();
+        let Some(row) = line.row else {
+            self.fetch_cycle = None;
+            return;
+        };
+        self.fetch_cycle = match self.fetch_cycle {
+            Some(cycle) => Some(cycle + 1),
+            None if self.pixel_x * PIXELS_PER_CYCLE == line.origin_x => Some(0),
+            None => None,
+        };
+        let Some(access) = self
+            .fetch_cycle
+            .and_then(|cycle| cycle.checked_sub(FETCH_DELAY))
+            .filter(|access| *access < line.columns * 2)
+        else {
+            return;
+        };
+        let byte = if access % 2 == 0 {
+            let character = read_screen(line.cell(row, access / 2));
+            self.fetched_character = character;
+            character
+        } else {
+            read_char_rom(line.glyph(row, self.fetched_character))
+        };
+        self.fetched_byte = Some(byte);
     }
 
     /// Paint the four pixels this machine cycle covers.
@@ -546,18 +631,11 @@ impl Vic6560 {
             return None;
         }
 
-        let char_row = row / line.char_height;
-        let cell = line
-            .screen_base
-            .wrapping_add((char_row * line.columns + x / 8) as u16);
+        let cell = line.cell(row, x / 8);
         let attribute = read_colour(cell);
         let ink = VIC_PALETTE[(attribute & 0x07) as usize];
 
-        let glyph = line.char_rom_base.wrapping_add(
-            u16::from(read_screen(cell)) * line.char_height as u16
-                + (row % line.char_height) as u16,
-        );
-        let bits = read_char_rom(glyph);
+        let bits = read_char_rom(line.glyph(row, read_screen(cell)));
         let dot = x % 8;
 
         // Colour RAM bit 3 puts the cell in multicolour: two bits a pixel,
@@ -1175,6 +1253,46 @@ mod tests {
     /// #362: the row count is read once, at the top of the frame. A frame
     /// that starts with 23 rows keeps them when register 3 is cut to five
     /// partway down, and the next frame has five.
+    #[test]
+    fn a_row_fetches_character_then_glyph_from_four_cycles_after_the_origin() {
+        for pal in [true, false] {
+            let mut vic = Vic6560::new(pal);
+            stock(&mut vic);
+            // Character `n` sits in column `n`; its glyph byte is `$80 + n`.
+            let tick = |vic: &mut Vic6560| {
+                vic.tick(
+                    |address| (address & 0x3F) as u8 % 22,
+                    |_| 0,
+                    |address| 0x80 + (address / 8 % 22) as u8,
+                )
+            };
+            // One frame, so the row count is latched.
+            while !tick(&mut vic) {}
+            let origin = u32::from(vic.regs[0] & 0x7F);
+            let first_line = u32::from(vic.regs[1]) * 2;
+            let mut fetches = Vec::new();
+            loop {
+                let done = tick(&mut vic);
+                if vic.scanline == first_line {
+                    fetches.push((vic.pixel_x, vic.fetched_byte()));
+                } else if vic.scanline < first_line {
+                    assert_eq!(vic.fetched_byte(), None, "no fetch above the display");
+                }
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(fetches.len() as u32, vic.cycles_per_line);
+            for (cycle, byte) in fetches {
+                let expected = cycle
+                    .checked_sub(origin + 4)
+                    .filter(|access| *access < 44)
+                    .map(|access| (access / 2) as u8 + if access % 2 == 0 { 0 } else { 0x80 });
+                assert_eq!(byte, expected, "pal {pal}, cycle {cycle}");
+            }
+        }
+    }
+
     #[test]
     fn the_row_count_is_read_at_the_top_of_the_frame() {
         let mut vic = Vic6560::new(PAL);
