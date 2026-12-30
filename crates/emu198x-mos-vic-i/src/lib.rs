@@ -324,6 +324,47 @@ impl LineState {
         let offset = character as u32 * self.char_height + row % self.char_height;
         self.char_rom_base.wrapping_add(offset as u16)
     }
+
+    /// The colours a cell draws from, given its colour RAM.
+    const fn colours(&self, attribute: u8) -> CellColours {
+        let ink = VIC_PALETTE[(attribute & 0x07) as usize];
+        // Colour RAM bit 3 puts the cell in multicolour: two bits a pixel,
+        // four pixels a byte, each two dots wide, drawing from four colours
+        // instead of two. Reading the bit as part of the colour index — which
+        // is what this did until #1091 — rendered every such cell as a solid
+        // hi-res glyph somewhere in the bright half of the palette.
+        if attribute & 0x08 != 0 {
+            CellColours::Multicolour([
+                self.reversible(ink, self.background),
+                self.border,
+                self.reversible(self.background, ink),
+                self.auxiliary,
+            ])
+        } else {
+            CellColours::Plain([
+                self.reversible(ink, self.background),
+                self.reversible(self.background, ink),
+            ])
+        }
+    }
+}
+
+/// What the bits of a cell's glyph stand for.
+enum CellColours {
+    /// One bit a dot.
+    Plain([u32; 2]),
+    /// Two bits a pixel, each two dots wide.
+    Multicolour([u32; 4]),
+}
+
+impl CellColours {
+    /// The colour of dot `dot`, from the left, of the glyph row `bits`.
+    const fn dot(&self, bits: u8, dot: u32) -> u32 {
+        match self {
+            Self::Plain(colours) => colours[(bits >> (7 - dot) & 1) as usize],
+            Self::Multicolour(colours) => colours[(bits >> (6 - (dot / 2) * 2) & 3) as usize],
+        }
+    }
 }
 
 impl Vic6560 {
@@ -420,6 +461,65 @@ impl Vic6560 {
         self.regs[reg] = value;
     }
 
+    /// Runs `cycles` cycles, exactly as that many calls to
+    /// [`tick`](Self::tick) would while the memory behind the callbacks stays
+    /// the same.
+    pub fn run(
+        &mut self,
+        cycles: u32,
+        read_screen: impl Fn(u16) -> u8,
+        read_colour: impl Fn(u16) -> u8,
+        read_char_rom: impl Fn(u16) -> u8,
+    ) {
+        self.run_sound(cycles);
+        let mut left = cycles;
+        while left != 0 {
+            // The first cycles of a line latch the counts, and the last one
+            // moves to the next, so those go one at a time.
+            let same_line = self.cycles_per_line - 1 - self.pixel_x;
+            if self.pixel_x < 2 || same_line == 0 {
+                self.tick_video(&read_screen, &read_colour, &read_char_rom);
+                left -= 1;
+                continue;
+            }
+            let cycles = left.min(same_line);
+            let first = self.pixel_x + 1;
+            self.pixel_x += cycles;
+            let line = self.line_state();
+            self.fetch_span(first, &line, &read_screen, &read_char_rom);
+            self.render_span(first, &line, &read_screen, &read_colour, &read_char_rom);
+            left -= cycles;
+        }
+    }
+
+    /// How many cycles until [`take_frame_complete`](Self::take_frame_complete)
+    /// next has a frame to report, counting the one that completes it.
+    #[must_use]
+    pub const fn cycles_to_frame_end(&self) -> u32 {
+        (self.lines_per_frame - self.scanline) * self.cycles_per_line - self.pixel_x
+    }
+
+    /// Which 1 KiB blocks of the chip's 16 KiB can reach the picture with the
+    /// registers as they are, one bit each from the bottom. A write to any
+    /// other block does not matter to it.
+    ///
+    /// Colour RAM has its own bus and is not included.
+    #[must_use]
+    pub fn displayed_blocks(&self) -> u16 {
+        // The counts latched for this line and frame can differ from the
+        // registers, which the next ones will use.
+        let columns = self.columns.max(u32::from(self.regs[2] & 0x7F));
+        let rows = self.rows.max(u32::from((self.regs[3] & 0x7E) >> 1));
+        let line = self.line_state();
+        let blocks = |base: u16, bytes: u32| {
+            let first = u32::from(base) >> 10;
+            let last = (u32::from(base) + bytes.max(1) - 1) >> 10;
+            (first..=last).fold(0_u16, |blocks, block| blocks | 1 << (block & 15))
+        };
+        blocks(line.screen_base, columns * rows)
+            | blocks(line.char_rom_base, 256 * line.char_height)
+    }
+
     /// Tick one VIC cycle. Call with callbacks for reading screen RAM,
     /// colour RAM, and character ROM.
     pub fn tick(
@@ -430,7 +530,16 @@ impl Vic6560 {
     ) -> bool {
         // The VIC clocks its sound once per machine cycle, same clock as video.
         self.clock_sound();
+        self.tick_video(&read_screen, &read_colour, &read_char_rom)
+    }
 
+    /// The video half of [`tick`](Self::tick).
+    fn tick_video(
+        &mut self,
+        read_screen: &impl Fn(u16) -> u8,
+        read_colour: &impl Fn(u16) -> u8,
+        read_char_rom: &impl Fn(u16) -> u8,
+    ) -> bool {
         self.pixel_x += 1;
 
         if self.pixel_x >= self.cycles_per_line {
@@ -441,14 +550,14 @@ impl Vic6560 {
                 self.scanline = 0;
                 self.frame_complete = true;
                 self.latch_counts();
-                self.fetch(&read_screen, &read_char_rom);
+                self.fetch(read_screen, read_char_rom);
                 return true;
             }
         }
 
         self.latch_counts();
-        self.fetch(&read_screen, &read_char_rom);
-        self.render_cycle(&read_screen, &read_colour, &read_char_rom);
+        self.fetch(read_screen, read_char_rom);
+        self.render_cycle(read_screen, read_colour, read_char_rom);
 
         false
     }
@@ -534,6 +643,99 @@ impl Vic6560 {
             read_char_rom(line.glyph(row, self.fetched_character))
         };
         self.fetched_byte = Some(byte);
+    }
+
+    /// What [`fetch`](Self::fetch) leaves behind after every cycle from
+    /// `first` to the current one, all on the same line.
+    fn fetch_span(
+        &mut self,
+        first: u32,
+        line: &LineState,
+        read_screen: &impl Fn(u16) -> u8,
+        read_char_rom: &impl Fn(u16) -> u8,
+    ) {
+        self.fetched_byte = None;
+        let Some(row) = line.row else {
+            self.fetch_cycle = None;
+            return;
+        };
+        // The fetch cycle at `first`, or the cycle that starts fetching.
+        let (from, at) = match self.fetch_cycle {
+            Some(cycle) => (first, cycle + 1),
+            None => (line.origin_x / PIXELS_PER_CYCLE, 0),
+        };
+        if from < first || from > self.pixel_x {
+            return;
+        }
+        let now = at + self.pixel_x - from;
+        self.fetch_cycle = Some(now);
+
+        let accesses = line.columns * 2;
+        let Some(last) = now.checked_sub(FETCH_DELAY) else {
+            return;
+        };
+        if accesses == 0 {
+            return;
+        }
+        // Characters are read on even accesses.
+        let character = last.min(accesses - 1) & !1;
+        if character + FETCH_DELAY >= at {
+            self.fetched_character = read_screen(line.cell(row, character / 2));
+        }
+        if last < accesses {
+            self.fetched_byte = Some(if last % 2 == 0 {
+                self.fetched_character
+            } else {
+                read_char_rom(line.glyph(row, self.fetched_character))
+            });
+        }
+    }
+
+    /// Draw every cycle from `first` to the current one, all on the same line.
+    fn render_span(
+        &mut self,
+        first: u32,
+        line: &LineState,
+        read_screen: &impl Fn(u16) -> u8,
+        read_colour: &impl Fn(u16) -> u8,
+        read_char_rom: &impl Fn(u16) -> u8,
+    ) {
+        let pal = self.lines_per_frame == lines_per_frame(true);
+        let Some(fb_y) = self
+            .scanline
+            .checked_sub(window_first_line(pal))
+            .filter(|y| *y < framebuffer_height(pal))
+        else {
+            return;
+        };
+        let window = window_first_pixel(pal);
+        let from = (first * PIXELS_PER_CYCLE).max(window);
+        let to = ((self.pixel_x + 1) * PIXELS_PER_CYCLE).min(window + self.fb_width);
+        if from >= to {
+            return;
+        }
+        let row_base = fb_y * self.fb_width;
+        let pixels = &mut self.framebuffer
+            [(row_base + from - window) as usize..(row_base + to - window) as usize];
+        pixels.fill(line.border);
+
+        let Some(row) = line.row else {
+            return;
+        };
+        let end = to.min(line.origin_x + line.columns * 8);
+        let mut raster_x = from.max(line.origin_x);
+        while raster_x < end {
+            let x = raster_x - line.origin_x;
+            let cell = line.cell(row, x / 8);
+            let colours = line.colours(read_colour(cell));
+            let bits = read_char_rom(line.glyph(row, read_screen(cell)));
+            let stop = end.min(raster_x + 8 - x % 8);
+            for raster_x in raster_x..stop {
+                let dot = (raster_x - line.origin_x) % 8;
+                pixels[(raster_x - from) as usize] = colours.dot(bits, dot);
+            }
+            raster_x = stop;
+        }
     }
 
     /// Paint the four pixels this machine cycle covers.
@@ -632,32 +834,9 @@ impl Vic6560 {
         }
 
         let cell = line.cell(row, x / 8);
-        let attribute = read_colour(cell);
-        let ink = VIC_PALETTE[(attribute & 0x07) as usize];
-
+        let colours = line.colours(read_colour(cell));
         let bits = read_char_rom(line.glyph(row, read_screen(cell)));
-        let dot = x % 8;
-
-        // Colour RAM bit 3 puts the cell in multicolour: two bits a pixel,
-        // four pixels a byte, each two dots wide, drawing from four colours
-        // instead of two. Reading the bit as part of the colour index — which
-        // is what this did until #1091 — rendered every such cell as a solid
-        // hi-res glyph somewhere in the bright half of the palette.
-        if attribute & 0x08 != 0 {
-            let pair = (bits >> (6 - (dot / 2) * 2)) & 0x03;
-            return Some(match pair {
-                0 => line.reversible(ink, line.background),
-                1 => line.border,
-                2 => line.reversible(line.background, ink),
-                _ => line.auxiliary,
-            });
-        }
-
-        Some(if bits >> (7 - dot) & 1 != 0 {
-            line.reversible(line.background, ink)
-        } else {
-            line.reversible(ink, line.background)
-        })
+        Some(colours.dot(bits, x % 8))
     }
 
     /// Take the frame-complete flag.
@@ -714,6 +893,34 @@ impl Vic6560 {
     #[must_use]
     pub fn take_audio(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.audio_buffer)
+    }
+
+    /// Clock the sound `cycles` times. Between the cycles that move a voice or
+    /// finish a sample, the level only accumulates.
+    fn run_sound(&mut self, cycles: u32) {
+        let mut left = cycles;
+        while left != 0 {
+            let voices = self.sound_ch.iter().map(|voice| i32::from(voice.ctr) - 1);
+            let sample = (self.cycles_per_sample - self.cycle_in_sample).ceil() as i32 - 1;
+            let quiet = voices
+                .fold(sample, i32::min)
+                .max(0)
+                .unsigned_abs()
+                .min(left);
+            if quiet == 0 {
+                self.clock_sound();
+                left -= 1;
+                continue;
+            }
+            for voice in &mut self.sound_ch {
+                voice.ctr -= quiet as i16;
+                self.accum += i32::from(voice.out) * quiet as i32;
+            }
+            self.accum_cycles += quiet as i32;
+            // Exact: the count stays below 32, and is a multiple of 2^-19.
+            self.cycle_in_sample += quiet as f32;
+            left -= quiet;
+        }
     }
 
     /// Advances the four sound sources by one machine cycle and, when a host
@@ -1597,5 +1804,102 @@ mod tests {
                 "{pal} places the stock display at {placed_x}, not inside its window"
             );
         }
+    }
+
+    /// Everything the chip saves apart from its picture.
+    fn without_picture(vic: &mut Vic6560) -> Vec<u8> {
+        let picture = std::mem::take(&mut vic.framebuffer);
+        let saved = postcard::to_allocvec(vic).expect("saves");
+        vic.framebuffer = picture;
+        saved
+    }
+
+    #[test]
+    fn running_matches_ticking() {
+        let (mut frames, mut drawn, mut fetched, mut on_a_row) = (0, 0, 0, 0);
+        let mut heard = 0;
+        for seed in 1..=40_u64 {
+            let mut state = 0x6560_6561 * seed;
+            let mut rng = move |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let pal = seed % 2 == 0;
+            let mut memory: Vec<u8> = (0..0x4000).map(|_| rng(256) as u8).collect();
+            let mut colour: Vec<u8> = (0..0x400).map(|_| rng(16) as u8).collect();
+            let mut ran = Vic6560::new(pal);
+            for reg in 0..16 {
+                ran.write(reg, rng(256) as u8);
+            }
+            // A display that usually meets the window.
+            ran.write(0, rng(24) as u8);
+            ran.write(1, rng(60) as u8);
+            let mut ticked = ran.clone();
+
+            for turn in 0..900 {
+                let longest = if turn % 17 == 0 {
+                    25_000
+                } else {
+                    [4, 90, 3_000][rng(3) as usize]
+                };
+                let cycles = rng(longest) as u32;
+                let to_end = ticked.cycles_to_frame_end();
+                let blocks = ticked.displayed_blocks();
+                let read = |addr: u16| {
+                    assert_ne!(
+                        blocks >> (addr >> 10 & 15) & 1,
+                        0,
+                        "{addr:04X} not displayed"
+                    );
+                    memory[usize::from(addr & 0x3FFF)]
+                };
+                let paint = |addr: u16| colour[usize::from(addr & 0x3FF)];
+                ran.run(cycles, read, paint, read);
+                for cycle in 1..=cycles {
+                    ticked.tick(read, paint, read);
+                    if cycle < to_end {
+                        assert!(!ticked.frame_complete, "ended early");
+                    } else {
+                        assert!(ticked.frame_complete, "ended late");
+                    }
+                }
+                assert!(
+                    ran.framebuffer == ticked.framebuffer
+                        && without_picture(&mut ran) == without_picture(&mut ticked),
+                    "seed {seed}, turn {turn}, {cycles} cycles"
+                );
+                fetched += u32::from(ticked.fetched_byte().is_some());
+                frames += u32::from(ran.take_frame_complete());
+                ticked.take_frame_complete();
+                if rng(4) == 0 {
+                    let sound = ticked.take_audio();
+                    assert_eq!(ran.take_audio(), sound);
+                    heard += sound.windows(2).filter(|pair| pair[0] != pair[1]).count();
+                }
+                match rng(4) {
+                    0 => {
+                        let reg = [rng(16), 3][rng(2) as usize] as u8;
+                        let value = rng(256) as u8;
+                        if reg > 1 || value < 60 {
+                            ran.write(reg, value);
+                            ticked.write(reg, value);
+                        }
+                    }
+                    1 => memory[rng(0x4000) as usize] = rng(256) as u8,
+                    2 => colour[rng(0x400) as usize] = rng(16) as u8,
+                    _ => {}
+                }
+                on_a_row += usize::from(ticked.line_state().row.is_some());
+            }
+            let first = ticked.framebuffer()[0];
+            drawn += ticked.framebuffer().iter().filter(|p| **p != first).count();
+        }
+        assert!(
+            frames > 900 && fetched > 2_000 && heard > 10_000,
+            "too little: {frames} frames, {fetched} fetches, {heard} samples"
+        );
+        assert!(drawn > 500_000 && on_a_row > 5_000, "{drawn} {on_a_row}");
     }
 }
