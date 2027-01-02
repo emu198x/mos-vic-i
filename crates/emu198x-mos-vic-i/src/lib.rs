@@ -190,6 +190,30 @@ const NTSC_LINE_0_DELAY: u32 = 33;
 /// hundreds of them.
 const FETCH_DELAY: u32 = 4;
 
+/// Pixels between the raster position a cycle belongs to and the picture its
+/// colour registers reach.
+///
+/// The colour registers act at the chip's output, after the character has been
+/// fetched and loaded, so a colour written in cycle `n` of a line, counting
+/// from the first in which the 6561 reports that line, first shows at raster
+/// pixel `4 * n - 23`. In cycle `n` the chip has therefore painted up to
+/// `4 * n - 24`.
+///
+/// tokra's photographs of a real NTSC VIC-20, in VICE's `vic_line0` test, show
+/// it. The program writes the background whole lines and 48 cycles after
+/// `$9004` changes, which [`NTSC_RASTER_LEAD`] makes cycle 11 of the drawn
+/// line, and the earliest change lands on the display's left edge. That edge
+/// is pixel 20, and the rule gives 21. Painting the very next pixels would put
+/// it three and a half characters into the display. The photographs settle the
+/// cycle but not the last pixel or two. That comes from the VIC-20 survey,
+/// whose raster programs agree with VICE's pictures at 24 and at no other
+/// value. The data sheet gives no timing.
+const OUTPUT_DELAY: i32 = 24;
+
+/// Cells of a line that can reach the window, which ends before the 33rd even
+/// with the display at the left edge of the raster.
+const VISIBLE_CELLS: usize = 32;
+
 use serde::{Deserialize, Serialize};
 
 /// VIC-20 machine-cycle clock — the rate the sound oscillators are clocked at
@@ -244,14 +268,18 @@ pub struct Vic6560 {
     /// Register 2's column count as the chip read it at the start of this
     /// line. See [`Vic6560::latch_counts`].
     columns: u32,
-    /// Cycles since the beam met the horizontal origin on a line that shows
-    /// characters, or `None` when no row is being fetched.
+    /// Cycles since this line's display opened, or `None` if it has not. See
+    /// [`RasterState`].
     fetch_cycle: Option<u32>,
     /// The character code the last matrix fetch read, which chooses the glyph
     /// the next cycle fetches.
     fetched_character: u8,
     /// The byte this cycle's fetch put on the video data bus.
     fetched_byte: Option<u8>,
+    /// Where the chip is in the display. Not part of this struct's serialised
+    /// form: see [`RasterState`].
+    #[serde(skip)]
+    raster: RasterState,
 
     // ---- sound ----
     /// The three tone channels (0-2) and the noise channel (3).
@@ -278,19 +306,54 @@ pub struct Vic6560 {
     audio_buffer: Vec<f32>,
 }
 
-/// What the registers say about the scan line being drawn.
+/// Where the frame is with the rows of text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Rows {
+    /// The raster has not reached the vertical origin.
+    #[default]
+    Above,
+    /// It has, but no line has met the horizontal origin yet.
+    Waiting,
+    /// Rows are being shown.
+    Open,
+    /// Every row has been shown. Nothing opens again until the next frame.
+    Done,
+}
+
+/// The display's progress through the frame, and the line of characters the
+/// chip has fetched.
 ///
-/// The colours come in fours because a multicolour cell draws from four, and
-/// three of them are shared by the whole line — only the ink is per cell.
-struct LineState {
-    origin_x: u32,
-    columns: u32,
-    char_height: u32,
-    /// The line's offset into the display, or `None` when the beam is above or
-    /// below it.
-    row: Option<u32>,
-    screen_base: u16,
-    char_rom_base: u16,
+/// The chip decides where its display is as the beam gets there, so a program
+/// that writes registers 0, 1, 3 or 5 partway down the picture changes what
+/// follows and not what came before. The vertical origin opens the rows, and
+/// the horizontal origin opens each line, at most once.
+///
+/// [`Vic6560`]'s own serialised form leaves this out, so that saves made
+/// before it existed still load. Save it beside the chip with
+/// [`Vic6560::raster_state`], and give it back with
+/// [`Vic6560::restore_raster_state`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RasterState {
+    rows: Rows,
+    /// Rows finished.
+    row: u8,
+    /// Scan line within the row.
+    row_line: u8,
+    /// Where the row's first character is in the screen matrix, in fetches:
+    /// two to a character. See [`Vic6560::latch_row`].
+    row_start: u16,
+    /// The same for the line being fetched.
+    line_start: u16,
+    /// Glyph in the low byte and colour in the high byte of each character
+    /// fetched for this line.
+    cells: [u16; VISIBLE_CELLS],
+}
+
+/// The colours that apply while some pixels are painted.
+///
+/// A multicolour cell draws from four, and three of them are shared by the
+/// whole line. Only the ink is per cell.
+struct Colours {
     /// Register 15 bits 2-0. Also multicolour's `01`.
     border: u32,
     /// Register 15 bits 7-4.
@@ -301,37 +364,24 @@ struct LineState {
     reverse: bool,
 }
 
-impl LineState {
+impl Colours {
     /// `normal` under reverse video, `reversed` otherwise.
     ///
     /// Reverse swaps ink and paper, and in a multicolour cell it swaps the
-    /// same pair — `00` and `10` trade places while the border and auxiliary
+    /// same pair: `00` and `10` trade places while the border and auxiliary
     /// colours stay put. MAME's `m_multiinverted` differs from `m_multi` in
     /// exactly those two entries.
     const fn reversible(&self, normal: u32, reversed: u32) -> u32 {
         if self.reverse { normal } else { reversed }
     }
 
-    /// Where the character code for `column` lives, `row` lines into the
-    /// display.
-    const fn cell(&self, row: u32, column: u32) -> u16 {
-        let offset = row / self.char_height * self.columns + column;
-        self.screen_base.wrapping_add(offset as u16)
-    }
-
-    /// Where `character`'s eight dots for display line `row` live.
-    const fn glyph(&self, row: u32, character: u8) -> u16 {
-        let offset = character as u32 * self.char_height + row % self.char_height;
-        self.char_rom_base.wrapping_add(offset as u16)
-    }
-
     /// The colours a cell draws from, given its colour RAM.
-    const fn colours(&self, attribute: u8) -> CellColours {
+    const fn cell(&self, attribute: u8) -> CellColours {
         let ink = VIC_PALETTE[(attribute & 0x07) as usize];
         // Colour RAM bit 3 puts the cell in multicolour: two bits a pixel,
         // four pixels a byte, each two dots wide, drawing from four colours
-        // instead of two. Reading the bit as part of the colour index — which
-        // is what this did until #1091 — rendered every such cell as a solid
+        // instead of two. Reading the bit as part of the colour index, which
+        // is what this did until #1091, rendered every such cell as a solid
         // hi-res glyph somewhere in the bright half of the palette.
         if attribute & 0x08 != 0 {
             CellColours::Multicolour([
@@ -397,6 +447,7 @@ impl Vic6560 {
             fetch_cycle: None,
             fetched_character: 0,
             fetched_byte: None,
+            raster: RasterState::default(),
             sound_ch: [SoundChannel::default(); 4],
             noise_lfsr: 0,
             noise_lfsr0_old: 0,
@@ -483,11 +534,7 @@ impl Vic6560 {
                 continue;
             }
             let cycles = left.min(same_line);
-            let first = self.pixel_x + 1;
-            self.pixel_x += cycles;
-            let line = self.line_state();
-            self.fetch_span(first, &line, &read_screen, &read_char_rom);
-            self.render_span(first, &line, &read_screen, &read_colour, &read_char_rom);
+            self.advance(cycles, &read_screen, &read_colour, &read_char_rom);
             left -= cycles;
         }
     }
@@ -510,14 +557,15 @@ impl Vic6560 {
         // registers, which the next ones will use.
         let columns = self.columns.max(u32::from(self.regs[2] & 0x7F));
         let rows = self.rows.max(u32::from((self.regs[3] & 0x7E) >> 1));
-        let line = self.line_state();
+        // Rows cut short or with another column count move the ones below, so
+        // count on from the row in hand. One more line can follow the last.
+        let cells = u32::from(self.raster.row_start / 2) + columns * (rows + 2);
         let blocks = |base: u16, bytes: u32| {
             let first = u32::from(base) >> 10;
             let last = (u32::from(base) + bytes.max(1) - 1) >> 10;
             (first..=last).fold(0_u16, |blocks, block| blocks | 1 << (block & 15))
         };
-        blocks(line.screen_base, columns * rows)
-            | blocks(line.char_rom_base, 256 * line.char_height)
+        blocks(self.screen_base(), cells) | blocks(self.glyph_base(), 256 * self.char_height())
     }
 
     /// Tick one VIC cycle. Call with callbacks for reading screen RAM,
@@ -540,26 +588,11 @@ impl Vic6560 {
         read_colour: &impl Fn(u16) -> u8,
         read_char_rom: &impl Fn(u16) -> u8,
     ) -> bool {
-        self.pixel_x += 1;
-
-        if self.pixel_x >= self.cycles_per_line {
-            self.pixel_x = 0;
-            self.scanline += 1;
-
-            if self.scanline >= self.lines_per_frame {
-                self.scanline = 0;
-                self.frame_complete = true;
-                self.latch_counts();
-                self.fetch(read_screen, read_char_rom);
-                return true;
-            }
+        if self.pixel_x + 1 < self.cycles_per_line {
+            self.advance(1, read_screen, read_colour, read_char_rom);
+            return false;
         }
-
-        self.latch_counts();
-        self.fetch(read_screen, read_char_rom);
-        self.render_cycle(read_screen, read_colour, read_char_rom);
-
-        false
+        self.next_line(read_screen, read_colour, read_char_rom)
     }
 
     /// Take the counts the chip reads once rather than continuously.
@@ -606,100 +639,203 @@ impl Vic6560 {
         self.fetched_byte
     }
 
-    /// Make this cycle's fetch, if the line has one: a character code, then
-    /// its glyph, for each column in turn. See [`FETCH_DELAY`].
-    ///
-    /// Lines above and below the framebuffer's window fetch too, because the
-    /// window is what a set shows and not what the chip does. A row still
-    /// being fetched when the line ends is cut off there. That case is not
-    /// measured.
-    fn fetch(&mut self, read_screen: &impl Fn(u16) -> u8, read_char_rom: &impl Fn(u16) -> u8) {
-        self.fetched_byte = None;
-        if self.pixel_x == 0 {
-            self.fetch_cycle = None;
-        }
-        let line = self.line_state();
-        let Some(row) = line.row else {
-            self.fetch_cycle = None;
-            return;
-        };
-        self.fetch_cycle = match self.fetch_cycle {
-            Some(cycle) => Some(cycle + 1),
-            None if self.pixel_x * PIXELS_PER_CYCLE == line.origin_x => Some(0),
-            None => None,
-        };
-        let Some(access) = self
-            .fetch_cycle
-            .and_then(|cycle| cycle.checked_sub(FETCH_DELAY))
-            .filter(|access| *access < line.columns * 2)
-        else {
-            return;
-        };
-        let byte = if access % 2 == 0 {
-            let character = read_screen(line.cell(row, access / 2));
-            self.fetched_character = character;
-            character
-        } else {
-            read_char_rom(line.glyph(row, self.fetched_character))
-        };
-        self.fetched_byte = Some(byte);
-    }
-
-    /// What [`fetch`](Self::fetch) leaves behind after every cycle from
-    /// `first` to the current one, all on the same line.
-    fn fetch_span(
+    /// Run `cycles` cycles that all belong to the current line.
+    fn advance(
         &mut self,
-        first: u32,
-        line: &LineState,
-        read_screen: &impl Fn(u16) -> u8,
-        read_char_rom: &impl Fn(u16) -> u8,
-    ) {
-        self.fetched_byte = None;
-        let Some(row) = line.row else {
-            self.fetch_cycle = None;
-            return;
-        };
-        // The fetch cycle at `first`, or the cycle that starts fetching.
-        let (from, at) = match self.fetch_cycle {
-            Some(cycle) => (first, cycle + 1),
-            None => (line.origin_x / PIXELS_PER_CYCLE, 0),
-        };
-        if from < first || from > self.pixel_x {
-            return;
-        }
-        let now = at + self.pixel_x - from;
-        self.fetch_cycle = Some(now);
-
-        let accesses = line.columns * 2;
-        let Some(last) = now.checked_sub(FETCH_DELAY) else {
-            return;
-        };
-        if accesses == 0 {
-            return;
-        }
-        // Characters are read on even accesses.
-        let character = last.min(accesses - 1) & !1;
-        if character + FETCH_DELAY >= at {
-            self.fetched_character = read_screen(line.cell(row, character / 2));
-        }
-        if last < accesses {
-            self.fetched_byte = Some(if last % 2 == 0 {
-                self.fetched_character
-            } else {
-                read_char_rom(line.glyph(row, self.fetched_character))
-            });
-        }
-    }
-
-    /// Draw every cycle from `first` to the current one, all on the same line.
-    fn render_span(
-        &mut self,
-        first: u32,
-        line: &LineState,
+        cycles: u32,
         read_screen: &impl Fn(u16) -> u8,
         read_colour: &impl Fn(u16) -> u8,
         read_char_rom: &impl Fn(u16) -> u8,
     ) {
+        self.open_rows();
+        let first = self.pixel_x + 1;
+        self.pixel_x += cycles;
+
+        let origin = self.origin_x();
+        if let Some(cycle) = &mut self.fetch_cycle {
+            *cycle += cycles;
+        } else if (first..=self.pixel_x).contains(&origin) && self.rows_showing() {
+            self.raster.rows = Rows::Open;
+            self.fetch_cycle = Some(self.pixel_x - origin);
+        }
+
+        self.latch_counts();
+        self.fetch(cycles, read_screen, read_colour, read_char_rom);
+        self.latch_row();
+        self.paint(first);
+    }
+
+    /// Run the cycle that moves to the next line, and report whether it
+    /// completes the frame.
+    fn next_line(
+        &mut self,
+        read_screen: &impl Fn(u16) -> u8,
+        read_colour: &impl Fn(u16) -> u8,
+        read_char_rom: &impl Fn(u16) -> u8,
+    ) -> bool {
+        self.open_rows();
+        self.pixel_x = 0;
+
+        // A line that is still fetching gets this cycle too.
+        if let Some(cycle) = &mut self.fetch_cycle {
+            *cycle += 1;
+        }
+        self.fetch(1, read_screen, read_colour, read_char_rom);
+        self.latch_row();
+        self.fetch_cycle = None;
+
+        self.scanline += 1;
+        if self.scanline >= self.lines_per_frame {
+            self.scanline = 0;
+            self.frame_complete = true;
+            self.raster = RasterState::default();
+            return true;
+        }
+
+        // An origin of 0 opens the line before the row count is looked at, so
+        // one more line shows below the last row.
+        let opens = self.origin_x() == 0 && self.rows_showing();
+        if self.raster.rows == Rows::Open {
+            if self.on_last_row_line() {
+                self.raster.row_line = 0;
+                self.raster.row += 1;
+                if u32::from(self.raster.row) == self.rows {
+                    self.raster.rows = Rows::Done;
+                }
+            } else {
+                self.raster.row_line += 1;
+            }
+        }
+        if opens {
+            if self.raster.rows == Rows::Waiting {
+                self.raster.rows = Rows::Open;
+            }
+            self.fetch_cycle = Some(0);
+        }
+        false
+    }
+
+    /// Open the rows if the raster is on the vertical origin.
+    ///
+    /// Any cycle of the origin's two lines will do, so a write to register 1
+    /// partway through them still counts.
+    fn open_rows(&mut self) {
+        if self.raster.rows == Rows::Above && u32::from(self.regs[1]) == self.scanline >> 1 {
+            self.raster.rows = if self.rows == 0 {
+                Rows::Done
+            } else {
+                Rows::Waiting
+            };
+        }
+    }
+
+    /// Whether a line that meets the horizontal origin shows characters.
+    const fn rows_showing(&self) -> bool {
+        matches!(self.raster.rows, Rows::Waiting | Rows::Open)
+    }
+
+    /// Whether this is the last scan line of a row of text.
+    const fn on_last_row_line(&self) -> bool {
+        let last = self.char_height() - 1;
+        self.raster.row_line as u32 & last == last
+    }
+
+    /// The fetches this line has made.
+    fn fetches(&self) -> u32 {
+        self.fetch_cycle
+            .map_or(0, |cycle| (cycle + 1).saturating_sub(FETCH_DELAY))
+            .min(self.columns * 2)
+    }
+
+    /// Make the last `cycles` cycles' fetches, if the line has any: a
+    /// character code with its colour, then its glyph, for each column in
+    /// turn. See [`FETCH_DELAY`].
+    ///
+    /// The registers that say where to fetch from are read for every fetch.
+    /// VICE's `vic6561/testmemfetch` programs change register 5 along a line
+    /// and print which columns should differ.
+    ///
+    /// Lines above and below the framebuffer's window fetch too, because the
+    /// window is what a set shows and not what the chip does.
+    fn fetch(
+        &mut self,
+        cycles: u32,
+        read_screen: &impl Fn(u16) -> u8,
+        read_colour: &impl Fn(u16) -> u8,
+        read_char_rom: &impl Fn(u16) -> u8,
+    ) {
+        self.fetched_byte = None;
+        let Some(now) = self.fetch_cycle else {
+            return;
+        };
+        let end = self.fetches();
+        let start = (now + 1).saturating_sub(cycles + FETCH_DELAY).min(end);
+        if start == 0 && end != 0 {
+            self.raster.line_start = self.raster.row_start;
+        }
+        let matrix = self
+            .screen_base()
+            .wrapping_add(self.raster.line_start.div_ceil(2));
+        let glyph_line = u32::from(self.raster.row_line) & (self.char_height() - 1);
+        for fetch in start..end {
+            let column = fetch / 2;
+            let address = matrix.wrapping_add(column as u16);
+            let byte = if fetch % 2 == 0 {
+                self.fetched_character = read_screen(address);
+                self.fetched_character
+            } else {
+                let offset = u32::from(self.fetched_character) * self.char_height() + glyph_line;
+                read_char_rom(self.glyph_base().wrapping_add(offset as u16))
+            };
+            if let Some(cell) = self.raster.cells.get_mut(column as usize) {
+                *cell = if fetch % 2 == 0 {
+                    *cell & 0x00FF | u16::from(read_colour(address)) << 8
+                } else {
+                    *cell & 0xFF00 | u16::from(byte)
+                };
+            }
+            self.fetched_byte = Some(byte);
+        }
+        if now >= FETCH_DELAY + self.columns * 2 {
+            self.fetched_byte = None;
+        }
+    }
+
+    /// On a row's last line, remember how far the line has got, which is where
+    /// the next row starts.
+    ///
+    /// So a row that the end of the line cuts short moves every row below it.
+    /// tokra's `vic_9000test` photographs of a real 6561 show this for 19
+    /// positions of the display. With register 0 at `x` from 25 up, each row
+    /// advances by `68 - x` fetches, two to a character. That is one fetch more
+    /// than the line has cycles for, so the last one falls in the next line's
+    /// first cycle. An odd count carries its half character over: with register
+    /// 0 at 27 the rows advance by 21, 20 and 21 characters, from 41 fetches
+    /// each. A row that starts on a half shows the character after it.
+    ///
+    /// The photographs for 28, 36, 44 and 52 show a further jump after the
+    /// first cut row, of 8 or 144 characters. Its cause isn't known and this
+    /// does not model it. Lines that never meet the horizontal origin count
+    /// towards a row's height but leave its start alone, as the photograph for
+    /// 68 shows.
+    fn latch_row(&mut self) {
+        let fetches = self.fetches();
+        if fetches != 0 && self.on_last_row_line() {
+            self.raster.row_start = self.raster.line_start.wrapping_add(fetches as u16);
+        }
+    }
+
+    /// Paint what the chip puts out in every cycle from `first` to the current
+    /// one. See [`OUTPUT_DELAY`].
+    ///
+    /// Every pixel of the window is written every line: border outside the
+    /// display and characters inside.
+    ///
+    /// The window starts and ends far enough inside the line that none of the
+    /// pixels left over for the next line's first cycles are in it. A
+    /// character is always fetched before its first pixel is due, so painting
+    /// many cycles after fetching for all of them changes nothing.
+    fn paint(&mut self, first: u32) {
         let pal = self.lines_per_frame == lines_per_frame(true);
         let Some(fb_y) = self
             .scanline
@@ -708,135 +844,108 @@ impl Vic6560 {
         else {
             return;
         };
-        let window = window_first_pixel(pal);
-        let from = (first * PIXELS_PER_CYCLE).max(window);
-        let to = ((self.pixel_x + 1) * PIXELS_PER_CYCLE).min(window + self.fb_width);
+        let window = window_first_pixel(pal) as i32;
+        let pixel = |cycle: u32| (cycle * PIXELS_PER_CYCLE) as i32 - OUTPUT_DELAY;
+        let from = (pixel(first) - 3).max(window);
+        let to = (pixel(self.pixel_x) + 1).min(window + self.fb_width as i32);
         if from >= to {
             return;
         }
-        let row_base = fb_y * self.fb_width;
-        let pixels = &mut self.framebuffer
-            [(row_base + from - window) as usize..(row_base + to - window) as usize];
-        pixels.fill(line.border);
+        let cells = (self.fetches() / 2).min(VISIBLE_CELLS as u32) as i32;
+        let colours = self.colours();
+        let row = (fb_y * self.fb_width) as i32 - window;
+        let pixels = &mut self.framebuffer[(row + from) as usize..(row + to) as usize];
+        pixels.fill(colours.border);
 
-        let Some(row) = line.row else {
+        let Some(cycle) = self.fetch_cycle else {
             return;
         };
-        let end = to.min(line.origin_x + line.columns * 8);
-        let mut raster_x = from.max(line.origin_x);
-        while raster_x < end {
-            let x = raster_x - line.origin_x;
-            let cell = line.cell(row, x / 8);
-            let colours = line.colours(read_colour(cell));
-            let bits = read_char_rom(line.glyph(row, read_screen(cell)));
-            let stop = end.min(raster_x + 8 - x % 8);
-            for raster_x in raster_x..stop {
-                let dot = (raster_x - line.origin_x) % 8;
-                pixels[(raster_x - from) as usize] = colours.dot(bits, dot);
+        let left = ((self.pixel_x - cycle) * PIXELS_PER_CYCLE) as i32;
+        let end = to.min(left + cells * 8);
+        let mut x = from.max(left);
+        while x < end {
+            let cell = self.raster.cells[((x - left) / 8) as usize];
+            let bits = cell as u8;
+            let cell_colours = colours.cell((cell >> 8) as u8);
+            let stop = end.min(x + 8 - (x - left) % 8);
+            for x in x..stop {
+                let dot = (x - left) as u32 % 8;
+                pixels[(x - from) as usize] = cell_colours.dot(bits, dot);
             }
-            raster_x = stop;
+            x = stop;
         }
     }
 
-    /// Paint the four pixels this machine cycle covers.
-    ///
-    /// Every pixel of the window is written every line — border outside the
-    /// display, character pixels inside — rather than the display alone over a
-    /// border painted once a frame. Two reasons. The display's position is the
-    /// registers' to decide, so there is no fixed rectangle to paint around;
-    /// and a border colour written partway down a frame has to land there,
-    /// which is the ordinary way a VIC-20 program draws a raster bar.
-    ///
-    /// Register decode follows MAME's `mos6560.cpp`: `XPOS` is register 0's
-    /// low seven bits times four pixels, `YPOS` register 1 times two scan
-    /// lines, `CHARS_X` register 2's low seven bits, `CHARS_Y` register 3 bits
-    /// 1-6, and register 3 bit 0 doubles the character height. `FRAMECOLOR` is
-    /// register 15's low **three** bits — bit 3 is the reverse-video flag, and
-    /// reading four bits made a program that toggled reverse change the border
-    /// colour with it.
-    fn render_cycle(
-        &mut self,
-        read_screen: &impl Fn(u16) -> u8,
-        read_colour: &impl Fn(u16) -> u8,
-        read_char_rom: &impl Fn(u16) -> u8,
-    ) {
-        let pal = self.lines_per_frame == lines_per_frame(true);
-        let fb_width = self.fb_width;
-
-        let Some(fb_y) = self.scanline.checked_sub(window_first_line(pal)) else {
-            return;
-        };
-        if fb_y >= framebuffer_height(pal) {
-            return;
-        }
-
-        let line = self.line_state();
-        let row_base = fb_y * fb_width;
-        for offset in 0..PIXELS_PER_CYCLE {
-            let raster_x = self.pixel_x * PIXELS_PER_CYCLE + offset;
-            let Some(fb_x) = raster_x.checked_sub(window_first_pixel(pal)) else {
-                continue;
-            };
-            if fb_x >= fb_width {
-                continue;
-            }
-
-            let colour = self
-                .display_pixel(raster_x, &line, read_screen, read_colour, read_char_rom)
-                .unwrap_or(line.border);
-            self.framebuffer[(row_base + fb_x) as usize] = colour;
-        }
+    /// Register 0's horizontal origin, in cycles.
+    fn origin_x(&self) -> u32 {
+        u32::from(self.regs[0] & 0x7F)
     }
 
-    /// Everything the registers say about the scan line being drawn.
-    ///
-    /// Read once per cycle rather than once per pixel, and gathered rather
-    /// than passed around: the pixel path needs eleven of these and a
-    /// parameter list that long stops being readable.
-    fn line_state(&self) -> LineState {
-        let colours = self.regs[0x0F];
-        let origin_y = u32::from(self.regs[1]) * 2;
-        let rows = self.rows;
-        let char_height = if self.regs[3] & 0x01 == 0 { 8 } else { 16 };
+    /// Scan lines in a row of text, from register 3.
+    const fn char_height(&self) -> u32 {
+        if self.regs[3] & 0x01 == 0 { 8 } else { 16 }
+    }
 
-        LineState {
-            origin_x: u32::from(self.regs[0] & 0x7F) * PIXELS_PER_CYCLE,
-            columns: self.columns,
-            char_height,
-            row: self
-                .scanline
-                .checked_sub(origin_y)
-                .filter(|y| *y < rows * char_height),
-            screen_base: (u16::from(self.regs[5]) & 0xF0) << 6
-                | (u16::from(self.regs[2]) & 0x80) << 2,
-            char_rom_base: (u16::from(self.regs[5]) & 0x0F) << 10,
-            border: VIC_PALETTE[(colours & 0x07) as usize],
-            background: VIC_PALETTE[(colours >> 4) as usize],
+    /// Where registers 2 and 5 put the screen matrix.
+    fn screen_base(&self) -> u16 {
+        (u16::from(self.regs[5]) & 0xF0) << 6 | (u16::from(self.regs[2]) & 0x80) << 2
+    }
+
+    /// Where register 5 puts the character glyphs.
+    fn glyph_base(&self) -> u16 {
+        (u16::from(self.regs[5]) & 0x0F) << 10
+    }
+
+    /// The colours the registers say.
+    ///
+    /// The border is register 15's low **three** bits. Bit 3 is the
+    /// reverse-video flag, and reading four bits made a program that toggled
+    /// reverse change the border colour with it.
+    fn colours(&self) -> Colours {
+        let register = self.regs[0x0F];
+        Colours {
+            border: VIC_PALETTE[(register & 0x07) as usize],
+            background: VIC_PALETTE[(register >> 4) as usize],
             auxiliary: VIC_PALETTE[(self.regs[0x0E] >> 4) as usize],
-            reverse: colours & 0x08 == 0,
+            reverse: register & 0x08 == 0,
         }
     }
 
-    /// The character pixel at raster position `raster_x`, or `None` when the
-    /// beam is outside the display and the border shows instead.
-    fn display_pixel(
-        &self,
-        raster_x: u32,
-        line: &LineState,
-        read_screen: &impl Fn(u16) -> u8,
-        read_colour: &impl Fn(u16) -> u8,
-        read_char_rom: &impl Fn(u16) -> u8,
-    ) -> Option<u32> {
-        let row = line.row?;
-        let x = raster_x.checked_sub(line.origin_x)?;
-        if x >= line.columns * 8 {
-            return None;
-        }
+    /// The display's progress, to save beside the chip.
+    #[must_use]
+    pub const fn raster_state(&self) -> &RasterState {
+        &self.raster
+    }
 
-        let cell = line.cell(row, x / 8);
-        let colours = line.colours(read_colour(cell));
-        let bits = read_char_rom(line.glyph(row, read_screen(cell)));
-        Some(colours.dot(bits, x % 8))
+    /// Put back the display's progress after loading the chip, or, with
+    /// `None`, work it out for a save made before it was recorded.
+    ///
+    /// Working it out assumes the registers have held still since the top of
+    /// the frame, which is how the chip used to be modelled. It is exact at a
+    /// frame's start. Part of the way along a line, the characters already
+    /// fetched are lost, and any not yet painted show as paper.
+    pub fn restore_raster_state(&mut self, state: Option<RasterState>) {
+        self.raster = state.unwrap_or_else(|| self.resumed_raster_state());
+    }
+
+    fn resumed_raster_state(&self) -> RasterState {
+        let mut state = RasterState::default();
+        let origin = u32::from(self.regs[1]) * 2;
+        if let Some(line) = self.scanline.checked_sub(origin)
+            && self.rows != 0
+        {
+            let row = (line / self.char_height()).min(self.rows);
+            state.rows = if row == self.rows {
+                Rows::Done
+            } else {
+                Rows::Open
+            };
+            state.row = row as u8;
+            state.row_line = (line % self.char_height()) as u8;
+            state.row_start = (row * self.columns * 2) as u16;
+            state.line_start = state.row_start;
+        }
+        state
     }
 
     /// Take the frame-complete flag.
@@ -1401,48 +1510,33 @@ mod tests {
     fn registers_2_and_5_select_the_screen_and_colour_offsets_together() {
         let mut vic = Vic6560::new(PAL);
         stock(&mut vic);
-        run_frame(&mut vic); // latch the row count
-        vic.scanline = 38 * 2;
+        run_frame(&mut vic);
 
-        let stock_line = vic.line_state();
-        assert_eq!(stock_line.screen_base, 0x3E00);
-        assert_eq!(
-            vic.display_pixel(
-                stock_line.origin_x,
-                &stock_line,
-                &|addr| {
-                    assert_eq!(addr, 0x3E00);
-                    1
-                },
-                &|addr| {
-                    assert_eq!(addr & 0x03FF, 0x0200, "$9600 colour offset");
-                    2
-                },
-                &|_| 0xFF,
-            ),
-            Some(VIC_PALETTE[2])
-        );
+        // The first character fetched on the top line, and its colour.
+        let first_fetch = |vic: &mut Vic6560| {
+            run_to(vic, 38 * 2, 12);
+            let (screen, colour) = (std::cell::Cell::new(None), std::cell::Cell::new(None));
+            while screen.get().is_none() {
+                vic.tick(
+                    |addr| {
+                        screen.set(Some(addr));
+                        1
+                    },
+                    |addr| {
+                        colour.set(Some(addr & 0x03FF));
+                        2
+                    },
+                    |_| 0xFF,
+                );
+            }
+            (screen.get(), colour.get())
+        };
+        assert_eq!(first_fetch(&mut vic), (Some(0x3E00), Some(0x0200)), "$9600");
 
         vic.write(0x02, 22); // clear screen/colour bit 9
         vic.write(0x05, 0xC0); // screen matrix at VIC $3000 / CPU $1000
-        let moved_line = vic.line_state();
-        assert_eq!(moved_line.screen_base, 0x3000);
-        assert_eq!(
-            vic.display_pixel(
-                moved_line.origin_x,
-                &moved_line,
-                &|addr| {
-                    assert_eq!(addr, 0x3000);
-                    1
-                },
-                &|addr| {
-                    assert_eq!(addr & 0x03FF, 0, "$9400 colour offset");
-                    2
-                },
-                &|_| 0xFF,
-            ),
-            Some(VIC_PALETTE[2])
-        );
+        run_frame(&mut vic);
+        assert_eq!(first_fetch(&mut vic), (Some(0x3000), Some(0)), "$9400");
     }
 
     /// Run `vic` on the solid-glyph screen of [`run_frame`] until it reaches
@@ -1806,6 +1900,203 @@ mod tests {
         }
     }
 
+    /// The first raster pixel and the last of colour `colour` on `line`, which
+    /// must be one run.
+    fn run_of(vic: &Vic6560, pal: bool, line: u32, colour: u8) -> (u32, u32) {
+        let y = line - window_first_line(pal);
+        let found: Vec<u32> = (0..vic.framebuffer_width())
+            .filter(|x| pixel(vic, *x, y) == VIC_PALETTE[usize::from(colour)])
+            .collect();
+        let (first, last) = (found[0], found[found.len() - 1]);
+        assert_eq!(found.len() as u32, last - first + 1, "one run");
+        let window = window_first_pixel(pal);
+        (window + first, window + last)
+    }
+
+    /// emu198x#1644: a colour written in cycle `n` of a line shows from raster
+    /// pixel `4n - 23`, in the border and the paper alike. tokra's photographs
+    /// of a real 6560 put a write in cycle 11 at the display's left edge.
+    #[test]
+    fn a_colour_write_shows_at_the_output() {
+        for pal in [true, false] {
+            for cycle in 13..50 {
+                let mut vic = Vic6560::new(pal);
+                stock(&mut vic);
+                let tick = |vic: &mut Vic6560, line, cycle| {
+                    while (vic.scanline, vic.pixel_x) != (line, cycle) {
+                        vic.tick(|_| 1, |_| 2, |_| 0);
+                    }
+                };
+                // A line of border, and a line of the display.
+                for (line, colours, colour) in [(40, 0x1C, 4), (100, 0x6B, 6)] {
+                    tick(&mut vic, line, cycle);
+                    vic.write(0x0F, colours);
+                    tick(&mut vic, line, cycle + 5);
+                    vic.write(0x0F, 0x1B);
+                    tick(&mut vic, line + 1, 0);
+                    let left = 4 * cycle - 23;
+                    let (from, to) = run_of(&vic, pal, line, colour);
+                    let edge = if line == 100 {
+                        4 * u32::from(vic.regs[0])
+                    } else {
+                        window_first_pixel(pal)
+                    };
+                    assert_eq!((from, to), (left.max(edge), left + 19), "pal {pal}");
+                }
+            }
+        }
+    }
+
+    /// Run `vic` to the end of `line`, which its first cycle may not have
+    /// passed, writing `origin` to register 0 at a cycle of it. Returns the
+    /// address and the cycle of each character it fetches.
+    fn characters_fetched(
+        vic: &mut Vic6560,
+        line: u32,
+        origin: Option<(u32, u8)>,
+    ) -> Vec<(u16, u32)> {
+        run_to(vic, line, 0);
+        let mut fetched = Vec::new();
+        while (vic.scanline, vic.pixel_x) != (line + 1, 0) {
+            if let Some((cycle, origin)) = origin
+                && cycle == vic.pixel_x
+            {
+                vic.write(0x00, origin);
+            }
+            let asked = std::cell::Cell::new(None);
+            vic.tick(
+                |address| {
+                    asked.set(Some(address));
+                    0
+                },
+                |_| 0,
+                |_| 0,
+            );
+            fetched.extend(asked.get().map(|address| (address, vic.pixel_x)));
+        }
+        fetched
+    }
+
+    /// emu198x#1644: register 0 opens the line in the cycle it names. A write
+    /// before that cycle moves this line, a write in it or after waits for the
+    /// next, and a line that has opened does not open again.
+    #[test]
+    fn the_horizontal_origin_opens_a_line_once() {
+        for (write_at, origin, opens_at) in [
+            (11, 20, Some(20)),
+            (12, 20, Some(12)),
+            (11, 11, None),
+            (30, 65, Some(12)),
+        ] {
+            let mut vic = Vic6560::new(PAL);
+            stock(&mut vic);
+            vic.write(0x00, 12);
+            run_frame(&mut vic);
+            let line = characters_fetched(&mut vic, 100, Some((write_at, origin)));
+            assert_eq!(line.first().map(|(_, cycle)| cycle - 4), opens_at);
+            assert_eq!(line.len(), if opens_at.is_some() { 22 } else { 0 });
+        }
+    }
+
+    /// emu198x#1644: once the rows have opened, moving the vertical origin
+    /// does not move them.
+    #[test]
+    fn the_vertical_origin_opens_the_rows_once() {
+        let mut vic = Vic6560::new(PAL);
+        stock(&mut vic);
+        run_frame(&mut vic);
+        run_to(&mut vic, 100, 0);
+        vic.write(0x01, 80);
+        let first_line = 38 * 2;
+        let row = (109 - first_line) / 8;
+        let line = characters_fetched(&mut vic, 109, None);
+        assert_eq!(line[0].0 % 0x200, (row * 22) as u16);
+        run_to(&mut vic, first_line + 23 * 8, 0);
+        assert!(
+            characters_fetched(&mut vic, 270, None).is_empty(),
+            "below the last row"
+        );
+    }
+
+    /// emu198x#1644: a row the end of the line cuts short moves the rows below.
+    ///
+    /// Where the three rows after the change start, from tokra's photographs
+    /// of a real 6561 (VICE's `vic_9000test/references`), for each value of
+    /// register 0. Row 4 starts at 88.
+    #[test]
+    fn rows_cut_short_continue_where_the_fetches_stopped() {
+        for (origin, starts) in [
+            (24, [110, 132, 154]),
+            (25, [110, 131, 153]),
+            (26, [109, 130, 151]),
+            (27, [109, 129, 150]),
+            (29, [108, 127, 147]),
+            (30, [107, 126, 145]),
+            (31, [107, 125, 144]),
+            (32, [106, 124, 142]),
+            (33, [106, 123, 141]),
+            (34, [105, 122, 139]),
+            (35, [105, 121, 138]),
+            (37, [104, 119, 135]),
+            (38, [103, 118, 133]),
+            (39, [103, 117, 132]),
+            (40, [102, 116, 130]),
+            (41, [102, 115, 129]),
+            (42, [101, 114, 127]),
+            (43, [101, 113, 126]),
+            (45, [100, 111, 123]),
+            // Never meets the origin, so the row in hand waits.
+            (72, [88, 88, 88]),
+        ] {
+            let mut vic = Vic6560::new(PAL);
+            stock(&mut vic);
+            vic.write(0x00, 12);
+            vic.write(0x01, 38);
+            run_frame(&mut vic);
+            let base = vic.screen_base();
+            run_to(&mut vic, 114, 30);
+            vic.write(0x00, origin);
+            let row = |vic: &mut Vic6560, line| {
+                characters_fetched(vic, line, None)
+                    .first()
+                    .map(|(address, _)| address - base)
+            };
+            let drawn = (origin < 71).then_some(());
+            assert_eq!(row(&mut vic, 116), drawn.map(|()| starts[0]), "{origin}");
+            assert_eq!(row(&mut vic, 124), drawn.map(|()| starts[1]), "{origin}");
+            run_to(&mut vic, 132, 0);
+            // The line in hand still finishes in the next one's first cycle.
+            vic.write(0x00, 12);
+            assert_eq!(row(&mut vic, 133), Some(starts[2]), "{origin}");
+        }
+    }
+
+    /// A save made before [`RasterState`] existed carries on with the same
+    /// picture, from the top of a frame or from between two lines of it.
+    #[test]
+    fn a_chip_without_its_raster_state_resumes_the_picture() {
+        for (line, cycle) in [(0, 0), (30, 20), (100, 0), (107, 0), (290, 40)] {
+            let mut vic = Vic6560::new(PAL);
+            stock(&mut vic);
+            let finish = |mut vic: Vic6560| {
+                while !vic.take_frame_complete() {
+                    vic.tick(|a| a as u8, |a| a as u8 & 7, |a| (a ^ a >> 5) as u8);
+                }
+                vic
+            };
+            vic = finish(vic);
+            run_to(&mut vic, line, cycle);
+            let mut resumed = vic.clone();
+            resumed.raster = RasterState::default();
+            resumed.restore_raster_state(None);
+            let mut exact = vic.clone();
+            exact.restore_raster_state(Some(vic.raster_state().clone()));
+            let expected = finish(vic).framebuffer;
+            assert!(finish(resumed).framebuffer == expected, "line {line}");
+            assert!(finish(exact).framebuffer == expected, "line {line}");
+        }
+    }
+
     /// Everything the chip saves apart from its picture.
     fn without_picture(vic: &mut Vic6560) -> Vec<u8> {
         let picture = std::mem::take(&mut vic.framebuffer);
@@ -1867,6 +2158,7 @@ mod tests {
                 }
                 assert!(
                     ran.framebuffer == ticked.framebuffer
+                        && ran.raster == ticked.raster
                         && without_picture(&mut ran) == without_picture(&mut ticked),
                     "seed {seed}, turn {turn}, {cycles} cycles"
                 );
@@ -1891,7 +2183,7 @@ mod tests {
                     2 => colour[rng(0x400) as usize] = rng(16) as u8,
                     _ => {}
                 }
-                on_a_row += usize::from(ticked.line_state().row.is_some());
+                on_a_row += usize::from(ticked.raster.rows == Rows::Open);
             }
             let first = ticked.framebuffer()[0];
             drawn += ticked.framebuffer().iter().filter(|p| **p != first).count();
