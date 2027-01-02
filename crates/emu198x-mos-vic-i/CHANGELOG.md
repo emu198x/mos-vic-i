@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/emu198x/mos-vic-i/compare/emu198x-mos-vic-i-v0.1.3...emu198x-mos-vic-i-v0.1.4) - 2027-01-02
+
+### Fixed
+
+- *(mos-vic-i)* leave multicolour characters alone in reverse video
+- *(mos-vic-i)* show reverse video two pixels after the other colours
+- *(mos-vic-i)* put raster effects where the real chip shows them
+
 ## [0.1.3](https://github.com/emu198x/mos-vic-i/compare/emu198x-mos-vic-i-v0.1.2...emu198x-mos-vic-i-v0.1.3) - 2026-12-30
 
 ### Performance
