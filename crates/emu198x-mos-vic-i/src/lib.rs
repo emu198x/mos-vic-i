@@ -210,6 +210,14 @@ const FETCH_DELAY: u32 = 4;
 /// value. The data sheet gives no timing.
 const OUTPUT_DELAY: i32 = 24;
 
+/// Pixels by which reverse video trails the other colours.
+///
+/// Register 15's bit 3 shows from raster pixel `4 * n - 21`, where the colours
+/// in the same register show from `4 * n - 23`. The only evidence is VICE,
+/// which has the same delay on both parts. No photograph or published
+/// measurement of it is known.
+const REVERSE_DELAY: i32 = 2;
+
 /// Cells of a line that can reach the window, which ends before the 33rd even
 /// with the display at the left edge of the raster.
 const VISIBLE_CELLS: usize = 32;
@@ -347,6 +355,8 @@ pub struct RasterState {
     /// Glyph in the low byte and colour in the high byte of each character
     /// fetched for this line.
     cells: [u16; VISIBLE_CELLS],
+    /// Reverse video as the last painted cycle left it. See [`REVERSE_DELAY`].
+    reverse: bool,
 }
 
 /// The colours that apply while some pixels are painted.
@@ -371,12 +381,13 @@ impl Colours {
     /// same pair: `00` and `10` trade places while the border and auxiliary
     /// colours stay put. MAME's `m_multiinverted` differs from `m_multi` in
     /// exactly those two entries.
-    const fn reversible(&self, normal: u32, reversed: u32) -> u32 {
-        if self.reverse { normal } else { reversed }
+    const fn reversible(reverse: bool, normal: u32, reversed: u32) -> u32 {
+        if reverse { normal } else { reversed }
     }
 
-    /// The colours a cell draws from, given its colour RAM.
-    const fn cell(&self, attribute: u8) -> CellColours {
+    /// The colours a cell draws from, given its colour RAM and whether reverse
+    /// video applies to it.
+    const fn cell(&self, attribute: u8, reverse: bool) -> CellColours {
         let ink = VIC_PALETTE[(attribute & 0x07) as usize];
         // Colour RAM bit 3 puts the cell in multicolour: two bits a pixel,
         // four pixels a byte, each two dots wide, drawing from four colours
@@ -385,15 +396,15 @@ impl Colours {
         // hi-res glyph somewhere in the bright half of the palette.
         if attribute & 0x08 != 0 {
             CellColours::Multicolour([
-                self.reversible(ink, self.background),
+                Self::reversible(reverse, ink, self.background),
                 self.border,
-                self.reversible(self.background, ink),
+                Self::reversible(reverse, self.background, ink),
                 self.auxiliary,
             ])
         } else {
             CellColours::Plain([
-                self.reversible(ink, self.background),
-                self.reversible(self.background, ink),
+                Self::reversible(reverse, ink, self.background),
+                Self::reversible(reverse, self.background, ink),
             ])
         }
     }
@@ -688,7 +699,10 @@ impl Vic6560 {
         if self.scanline >= self.lines_per_frame {
             self.scanline = 0;
             self.frame_complete = true;
-            self.raster = RasterState::default();
+            self.raster = RasterState {
+                reverse: self.raster.reverse,
+                ..RasterState::default()
+            };
             return true;
         }
 
@@ -836,6 +850,8 @@ impl Vic6560 {
     /// character is always fetched before its first pixel is due, so painting
     /// many cycles after fetching for all of them changes nothing.
     fn paint(&mut self, first: u32) {
+        let colours = self.colours();
+        let trailing = std::mem::replace(&mut self.raster.reverse, colours.reverse);
         let pal = self.lines_per_frame == lines_per_frame(true);
         let Some(fb_y) = self
             .scanline
@@ -846,13 +862,13 @@ impl Vic6560 {
         };
         let window = window_first_pixel(pal) as i32;
         let pixel = |cycle: u32| (cycle * PIXELS_PER_CYCLE) as i32 - OUTPUT_DELAY;
-        let from = (pixel(first) - 3).max(window);
+        let output = pixel(first) - 3;
+        let from = output.max(window);
         let to = (pixel(self.pixel_x) + 1).min(window + self.fb_width as i32);
         if from >= to {
             return;
         }
         let cells = (self.fetches() / 2).min(VISIBLE_CELLS as u32) as i32;
-        let colours = self.colours();
         let row = (fb_y * self.fb_width) as i32 - window;
         let pixels = &mut self.framebuffer[(row + from) as usize..(row + to) as usize];
         pixels.fill(colours.border);
@@ -862,12 +878,22 @@ impl Vic6560 {
         };
         let left = ((self.pixel_x - cycle) * PIXELS_PER_CYCLE) as i32;
         let end = to.min(left + cells * 8);
+        let changes = if trailing == colours.reverse {
+            from
+        } else {
+            output + REVERSE_DELAY
+        };
         let mut x = from.max(left);
         while x < end {
             let cell = self.raster.cells[((x - left) / 8) as usize];
             let bits = cell as u8;
-            let cell_colours = colours.cell((cell >> 8) as u8);
-            let stop = end.min(x + 8 - (x - left) % 8);
+            let mut stop = end.min(x + 8 - (x - left) % 8);
+            let mut reverse = colours.reverse;
+            if x < changes {
+                stop = stop.min(changes);
+                reverse = trailing;
+            }
+            let cell_colours = colours.cell((cell >> 8) as u8, reverse);
             for x in x..stop {
                 let dot = (x - left) as u32 % 8;
                 pixels[(x - from) as usize] = cell_colours.dot(bits, dot);
@@ -945,6 +971,7 @@ impl Vic6560 {
             state.row_start = (row * self.columns * 2) as u16;
             state.line_start = state.row_start;
         }
+        state.reverse = self.colours().reverse;
         state
     }
 
@@ -1943,6 +1970,27 @@ mod tests {
                     };
                     assert_eq!((from, to), (left.max(edge), left + 19), "pal {pal}");
                 }
+            }
+        }
+    }
+
+    /// emu198x#1644: reverse video shows two pixels after a colour written to
+    /// the same register, going on and coming off.
+    #[test]
+    fn reverse_video_trails_the_colours() {
+        for pal in [true, false] {
+            for cycle in 20..45 {
+                let mut vic = Vic6560::new(pal);
+                stock(&mut vic);
+                run_frame(&mut vic);
+                run_to(&mut vic, 100, cycle);
+                vic.write(0x0F, 0x13);
+                run_to(&mut vic, 100, cycle + 5);
+                vic.write(0x0F, 0x1B);
+                run_to(&mut vic, 101, 0);
+                let left = 4 * cycle - 21;
+                // The solid glyph's ink gives way to the paper.
+                assert_eq!(run_of(&vic, pal, 100, 1), (left, left + 19), "pal {pal}");
             }
         }
     }
