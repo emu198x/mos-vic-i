@@ -375,18 +375,12 @@ struct Colours {
 }
 
 impl Colours {
-    /// `normal` under reverse video, `reversed` otherwise.
-    ///
-    /// Reverse swaps ink and paper, and in a multicolour cell it swaps the
-    /// same pair: `00` and `10` trade places while the border and auxiliary
-    /// colours stay put. MAME's `m_multiinverted` differs from `m_multi` in
-    /// exactly those two entries.
-    const fn reversible(reverse: bool, normal: u32, reversed: u32) -> u32 {
-        if reverse { normal } else { reversed }
-    }
-
     /// The colours a cell draws from, given its colour RAM and whether reverse
     /// video applies to it.
+    ///
+    /// Reverse swaps the ink and the paper of a plain cell. It has no effect on
+    /// a multicolour one: Nick Hampshire's *VIC Revealed* (1982, pp. 119 and
+    /// 141) and COMPUTE!'s *Mapping the VIC* (1984, p. 139) both say so.
     const fn cell(&self, attribute: u8, reverse: bool) -> CellColours {
         let ink = VIC_PALETTE[(attribute & 0x07) as usize];
         // Colour RAM bit 3 puts the cell in multicolour: two bits a pixel,
@@ -395,17 +389,11 @@ impl Colours {
         // is what this did until #1091, rendered every such cell as a solid
         // hi-res glyph somewhere in the bright half of the palette.
         if attribute & 0x08 != 0 {
-            CellColours::Multicolour([
-                Self::reversible(reverse, ink, self.background),
-                self.border,
-                Self::reversible(reverse, self.background, ink),
-                self.auxiliary,
-            ])
+            CellColours::Multicolour([self.background, self.border, ink, self.auxiliary])
+        } else if reverse {
+            CellColours::Plain([ink, self.background])
         } else {
-            CellColours::Plain([
-                Self::reversible(reverse, ink, self.background),
-                Self::reversible(reverse, self.background, ink),
-            ])
+            CellColours::Plain([self.background, ink])
         }
     }
 }
@@ -1780,11 +1768,10 @@ mod tests {
         }
     }
 
-    /// Reverse video swaps ink and paper in a multicolour cell too, and only
-    /// those two: MAME's `m_multiinverted` differs from `m_multi` in entries 0
-    /// and 2 and leaves the border and auxiliary colours where they are.
+    /// Register 15's bit 3 "has no effect when the 'Multicolour' mode is
+    /// selected" (*VIC Revealed*, 1982, p. 119).
     #[test]
-    fn reverse_video_swaps_only_the_ink_and_paper_of_a_multicolour_cell() {
+    fn reverse_video_leaves_a_multicolour_cell_alone() {
         let mut vic = Vic6560::new(PAL);
         stock(&mut vic);
         vic.write(0x0E, 0x50);
@@ -1792,7 +1779,7 @@ mod tests {
         run_frame_with(&mut vic, |_| 0x08 | 2, |_| 0b00_01_10_11);
 
         let (x, y) = stock_origin();
-        for (dot, expected) in [(0, 2), (2, 3), (4, 1), (6, 5)] {
+        for (dot, expected) in [(0, 1), (2, 3), (4, 2), (6, 5)] {
             assert_eq!(
                 pixel(&vic, x + dot, y),
                 VIC_PALETTE[expected],
